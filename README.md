@@ -1,6 +1,6 @@
 # Pipeline Lakehouse Olist
 
-Projet de Data Engineering réalisé dans le cadre du PFE à l'ENSA Tétouan. Le pipeline traite le jeu de données public Olist, composé de neuf fichiers CSV, selon une architecture médaillon Bronze/Silver/Gold.
+Le pipeline traite le jeu de données public Olist, composé de neuf fichiers CSV, selon une architecture médaillon Bronze/Silver/Gold.
 
 ## Architecture
 
