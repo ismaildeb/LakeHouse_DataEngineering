@@ -1,0 +1,246 @@
+# =============================================================================
+# docker-compose.yml  –  Olist LakeHouse Pipeline
+#
+# Services:
+#   spark-master        Apache Spark 3.5.8 master node
+#   spark-worker        Apache Spark 3.5.8 worker node
+#   postgres-airflow    PostgreSQL 15 – Airflow metadata DB (port 5432, internal)
+#   postgres-warehouse  PostgreSQL 15 – Gold data warehouse (port 5433, exposed)
+#   airflow-init        One-shot DB migration + admin user creation
+#   airflow-webserver   Airflow UI  (port 8085)
+#   airflow-scheduler   Airflow scheduler (LocalExecutor)
+#   metabase            Metabase BI  (port 3000)
+#
+# Usage:
+#   cp .env.example .env   # fill in your secrets
+#   docker compose up -d   # start all services
+# =============================================================================
+
+x-airflow-common: &airflow-common
+  build:
+    context: ./airflow
+    dockerfile: Dockerfile
+  env_file: .env
+  environment:
+    # Executor: LocalExecutor needs only the metadata DB, no Celery broker
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY}
+    AIRFLOW__CORE__SECRET_KEY: ${AIRFLOW__CORE__SECRET_KEY}
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${POSTGRES_AIRFLOW_USER}:${POSTGRES_AIRFLOW_PASSWORD}@postgres-airflow:5432/${POSTGRES_AIRFLOW_DB}
+    AIRFLOW__WEBSERVER__WEB_SERVER_MASTER_TIMEOUT: "300"
+    # Spark connection – used by PySpark jobs submitted through Airflow operators
+    SPARK_MASTER_URL: ${SPARK_MASTER_URL}
+    SPARK_DRIVER_MEMORY: ${SPARK_DRIVER_MEMORY:-512m}
+    PYSPARK_SUBMIT_ARGS: "--driver-memory ${SPARK_DRIVER_MEMORY:-512m} pyspark-shell"
+    # Data paths inside containers (mounted below)
+    RAW_DATA_PATH: ${RAW_DATA_PATH}
+    BRONZE_PATH: ${BRONZE_PATH}
+    SILVER_PATH: ${SILVER_PATH}
+    GOLD_PATH: ${GOLD_PATH}
+    # Warehouse connection – used by Gold loaders
+    POSTGRES_WAREHOUSE_USER: ${POSTGRES_WAREHOUSE_USER}
+    POSTGRES_WAREHOUSE_PASSWORD: ${POSTGRES_WAREHOUSE_PASSWORD}
+    POSTGRES_WAREHOUSE_DB: ${POSTGRES_WAREHOUSE_DB}
+    # Containers use the service port; 5433 is only published on the host.
+    POSTGRES_WAREHOUSE_PORT: "5432"
+  volumes:
+    # Project source code and data mounted read-write so Spark jobs can write Parquet
+    - .:/opt/project
+    - ./airflow/dags:/opt/airflow/dags
+    - ./airflow/plugins:/opt/airflow/plugins
+    - ./airflow/logs:/opt/airflow/logs
+  depends_on:
+    postgres-airflow:
+      condition: service_healthy
+  networks:
+    - lakehouse-net
+
+services:
+  # ---------------------------------------------------------------------------
+  # Spark Master (Apache official image)
+  # ---------------------------------------------------------------------------
+  spark-master:
+    build:
+      context: ./spark
+      dockerfile: Dockerfile
+    container_name: spark-master
+    hostname: spark-master
+    entrypoint: ["/opt/spark/bin/spark-class"]
+    command: ["org.apache.spark.deploy.master.Master"]
+    ports:
+      - "7077:7077"   # Spark master RPC
+      - "8081:8080"   # Spark master Web UI
+    volumes:
+      - .:/opt/project
+    networks:
+      - lakehouse-net
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8080/ >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+
+  # ---------------------------------------------------------------------------
+  # Spark Worker
+  # ---------------------------------------------------------------------------
+  spark-worker:
+    build:
+      context: ./spark
+      dockerfile: Dockerfile
+    container_name: spark-worker
+    hostname: spark-worker
+    entrypoint: ["/opt/spark/bin/spark-class"]
+    command: ["org.apache.spark.deploy.worker.Worker", "spark://spark-master:7077", "--cores", "2", "--memory", "2G"]
+    ports:
+      - "8082:8081"   # Spark worker Web UI
+    volumes:
+      - .:/opt/project
+    depends_on:
+      spark-master:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8081/ >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+    networks:
+      - lakehouse-net
+
+  # ---------------------------------------------------------------------------
+  # PostgreSQL – Airflow metadata (internal only, NOT exposed on host)
+  # ---------------------------------------------------------------------------
+  postgres-airflow:
+    image: postgres:15.6-alpine
+    container_name: postgres-airflow
+    env_file: .env
+    environment:
+      POSTGRES_USER: ${POSTGRES_AIRFLOW_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_AIRFLOW_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_AIRFLOW_DB}
+    volumes:
+      - postgres-airflow-data:/var/lib/postgresql/data
+    networks:
+      - lakehouse-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_AIRFLOW_USER} -d ${POSTGRES_AIRFLOW_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ---------------------------------------------------------------------------
+  # PostgreSQL – Data Warehouse (Gold layer, exposed on port 5433)
+  # ---------------------------------------------------------------------------
+  postgres-warehouse:
+    image: postgres:15.6-alpine
+    container_name: postgres-warehouse
+    env_file: .env
+    environment:
+      POSTGRES_USER: ${POSTGRES_WAREHOUSE_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_WAREHOUSE_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_WAREHOUSE_DB}
+    ports:
+      - "5433:5432"
+    volumes:
+      - postgres-warehouse-data:/var/lib/postgresql/data
+      - ./sql/ddl:/docker-entrypoint-initdb.d  # auto-runs DDL on first start
+    networks:
+      - lakehouse-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_WAREHOUSE_USER} -d ${POSTGRES_WAREHOUSE_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ---------------------------------------------------------------------------
+  # Airflow – DB init (runs once then exits)
+  # ---------------------------------------------------------------------------
+  airflow-init:
+    <<: *airflow-common
+    container_name: airflow-init
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        airflow db migrate
+        airflow users create \
+          --username admin \
+          --password admin \
+          --firstname Admin \
+          --lastname User \
+          --role Admin \
+          --email admin@olist.local
+    restart: "no"
+
+  # ---------------------------------------------------------------------------
+  # Airflow – Webserver
+  # ---------------------------------------------------------------------------
+  airflow-webserver:
+    <<: *airflow-common
+    container_name: airflow-webserver
+    command:
+      - bash
+      - -c
+      - |
+        rm -f /opt/airflow/airflow-webserver.pid
+        exec airflow webserver --workers 2 --worker-timeout 300
+    ports:
+      - "8085:8080"   # Using 8085 on host to avoid conflicts
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 300s
+    restart: unless-stopped
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+
+  # ---------------------------------------------------------------------------
+  # Airflow – Scheduler (LocalExecutor: scheduler itself runs tasks)
+  # ---------------------------------------------------------------------------
+  airflow-scheduler:
+    <<: *airflow-common
+    container_name: airflow-scheduler
+    command: scheduler
+    restart: unless-stopped
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+
+  # ---------------------------------------------------------------------------
+  # Metabase – BI Dashboard
+  # ---------------------------------------------------------------------------
+  metabase:
+    image: metabase/metabase:v0.50.36
+    container_name: metabase
+    ports:
+      - "3000:3000"
+    environment:
+      # Metabase uses its own embedded H2 DB by default (fine for a PFE project)
+      MB_DB_TYPE: h2
+    volumes:
+      - metabase-data:/metabase-data
+    networks:
+      - lakehouse-net
+    depends_on:
+      postgres-warehouse:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:3000/api/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+
+# =============================================================================
+# Networks & Volumes
+# =============================================================================
+networks:
+  lakehouse-net:
+    driver: bridge
+
+volumes:
+  postgres-airflow-data:
+  postgres-warehouse-data:
+  metabase-data:
