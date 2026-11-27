@@ -69,6 +69,22 @@ class TestIngestTable:
         expected_cols = {"order_id", "customer_id", "order_status", "order_purchase_timestamp"}
         assert set(df.columns) == expected_cols
 
+    def test_reads_multiline_quoted_fields(self, spark: SparkSession, tmp_path):
+        csv_file = tmp_path / "multiline.csv"
+        csv_file.write_text(
+            'review_id,comment\n'
+            'r1,"first line\nsecond line, with a ""quoted"" word"\n'
+            'r2,"single-line review"\n',
+            encoding="utf-8",
+        )
+
+        df = ingest_table(spark, "test_reviews", str(csv_file), str(tmp_path))
+
+        assert df.count() == 2
+        assert df.where("review_id = 'r1'").first()["comment"] == (
+            'first line\nsecond line, with a "quoted" word'
+        )
+
     def test_raises_on_missing_csv(self, spark: SparkSession, tmp_path):
         """ingest_table() must raise FileNotFoundError when the source CSV is absent."""
         with pytest.raises(FileNotFoundError, match="CSV not found"):

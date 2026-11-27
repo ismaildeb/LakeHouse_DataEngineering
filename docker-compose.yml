@@ -218,8 +218,9 @@ services:
     ports:
       - "3000:3000"
     environment:
-      # Metabase uses its own embedded H2 DB by default (fine for a PFE project)
+      # Persist the embedded H2 application database in the named volume below.
       MB_DB_TYPE: h2
+      MB_DB_FILE: /metabase-data/metabase.db
     volumes:
       - metabase-data:/metabase-data
     networks:

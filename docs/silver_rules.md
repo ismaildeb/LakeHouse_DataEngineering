@@ -5,6 +5,8 @@
 Les donnees Bronze sont conservees sans transformation. La couche Silver
 applique des conversions explicites, conserve les lignes valides et rejette
 seulement les enregistrements dont une cle primaire requise est absente.
+Le lecteur Bronze prend en charge les champs CSV entre guillemets qui couvrent
+plusieurs lignes, notamment les commentaires d'avis Olist.
 
 ## Regles communes
 
@@ -33,3 +35,22 @@ seulement les enregistrements dont une cle primaire requise est absente.
 - Les champs géographiques, métier ou temporels facultatifs restent à `null`.
 - Les `null` issus d’une conversion invalide sont conservés afin d’être
   traçables et traités par les contrôles qualité.
+
+## Contrôles Great Expectations
+
+- Chaque table doit contenir au moins une ligne; ses clés doivent être
+  présentes et uniques (unicité composée pour les clés composites).
+- Les coordonnées sont limitées à latitude `[-90, 90]` et longitude
+  `[-180, 180]`.
+- Les prix, frais de port, montants de paiement et dimensions produit ne
+  peuvent pas être négatifs; les séquences et échéances de paiement commencent
+  à `1`.
+- Les notes d'avis doivent être comprises entre `1` et `5`.
+- Les valeurs obligatoires des lignes de commande, paiements et avis ne peuvent
+  pas être nulles; les références client, commande, produit et vendeur doivent
+  exister dans leur table Silver de référence.
+- Lorsqu'une date d'achat, de livraison ou estimée est présente, une date de
+  livraison ou estimée ne peut pas précéder la date d'achat.
+- Les valeurs nulles de champs métier facultatifs sont ignorées par les règles
+  de plage et d'ordre des dates; les données invalides non nulles font échouer
+  le contrôle qualité.

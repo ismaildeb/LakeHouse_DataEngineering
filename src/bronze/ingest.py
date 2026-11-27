@@ -91,6 +91,9 @@ def ingest_table(
         .option("header", "true")
         .option("inferSchema", "false")   # keep everything as StringType in Bronze
         .option("encoding", "UTF-8")
+        .option("multiLine", "true")
+        .option("quote", '"')
+        .option("escape", '"')
         .csv(csv_path)
     )
 

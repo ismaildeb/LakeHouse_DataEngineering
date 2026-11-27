@@ -28,6 +28,8 @@ flowchart LR
 
 Airflow orchestre les étapes Bronze → Silver → Qualité → Gold. Chaque étape du DAG est configurée avec des retries; les sorties de données sont remplacées lors d'une nouvelle exécution.
 
+Le DAG lance PySpark en mode local (`local[1]`) dans les conteneurs Airflow. Les services `spark-master` et `spark-worker` sont définis dans Docker Compose, mais ne sont pas utilisés par les tâches actuelles; le traitement n'est donc pas distribué sur ce cluster.
+
 ## Stack technique
 
 - Docker Compose
@@ -154,6 +156,17 @@ Au premier accès à Metabase, crée un compte administrateur. Ajoute ensuite un
 
 Metabase et PostgreSQL sont sur le réseau Docker Compose : utilise `postgres-warehouse:5432` dans Metabase. Le port `5433` est réservé aux connexions depuis Windows.
 
+Le volume Docker `metabase-data` conserve la base applicative H2 via `MB_DB_FILE=/metabase-data/metabase.db`. Pour une installation existante créée avant ce réglage, sauvegarde puis migre la base avant de recréer Metabase :
+
+```powershell
+docker compose stop metabase
+docker cp metabase:/metabase.db/metabase.db.mv.db ..\metabase-backup.mv.db
+docker cp ..\metabase-backup.mv.db metabase:/metabase-data/metabase.db.mv.db
+docker compose up -d metabase
+```
+
+L'image Metabase de ce projet s'exécute en root; aucun `chown` n'est nécessaire. Garde `metabase-backup.mv.db` tant que tu n'as pas vérifié que les questions et dashboards existants sont présents. Ne supprime pas le volume `metabase-data`.
+
 Crée les questions SQL depuis l'éditeur Metabase en copiant les requêtes de [`sql/kpi/`](sql/kpi/), puis enregistre-les et ajoute-les à un tableau de bord nommé **Olist – Logistique et ventes** :
 
 | Requête SQL | Visualisation conseillée | Définition |
@@ -165,6 +178,7 @@ Crée les questions SQL depuis l'éditeur Metabase en copiant les requêtes de [
 | [`05_review_by_lateness.sql`](sql/kpi/05_review_by_lateness.sql) | Barres groupées | Note moyenne selon le statut de retard. |
 
 Les KPI sont calculés à la granularité des lignes d'articles de `fact_order_items`. Une note liée à une commande peut donc contribuer à plusieurs lignes d'articles pour cette commande.
+Lorsqu'une commande possède plusieurs avis, Gold conserve le plus récent selon la date de création, puis la date de réponse; `review_id`, la note et le contenu canonique de l'avis départagent les égalités de façon reproductible.
 
 Captures du dashboard Metabase après sa configuration :
 

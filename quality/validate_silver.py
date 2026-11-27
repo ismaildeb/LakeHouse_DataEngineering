@@ -34,6 +34,65 @@ PRIMARY_KEYS = {
     "product_category_name_translation": ["product_category_name"],
 }
 
+REQUIRED_COLUMNS = {
+    "orders": ["customer_id"],
+    "order_items": [
+        "product_id",
+        "seller_id",
+        "price",
+        "freight_value",
+    ],
+    "order_payments": ["payment_value"],
+    "order_reviews": ["review_score"],
+}
+
+REFERENTIAL_KEYS = {
+    "orders": (("customer_id", "customers", "customer_id"),),
+    "order_items": (
+        ("order_id", "orders", "order_id"),
+        ("product_id", "products", "product_id"),
+        ("seller_id", "sellers", "seller_id"),
+    ),
+    "order_payments": (("order_id", "orders", "order_id"),),
+    "order_reviews": (("order_id", "orders", "order_id"),),
+}
+
+COLUMN_RANGES = {
+    "geolocation": {
+        "geolocation_lat": (-90, 90),
+        "geolocation_lng": (-180, 180),
+    },
+    "order_items": {
+        "order_item_id": (1, None),
+        "price": (0, None),
+        "freight_value": (0, None),
+    },
+    "order_payments": {
+        "payment_sequential": (1, None),
+        "payment_installments": (1, None),
+        "payment_value": (0, None),
+    },
+    "order_reviews": {
+        "review_score": (1, 5),
+    },
+    "products": {
+        "product_name_lenght": (0, None),
+        "product_description_lenght": (0, None),
+        "product_photos_qty": (0, None),
+        "product_weight_g": (0, None),
+        "product_length_cm": (0, None),
+        "product_height_cm": (0, None),
+        "product_width_cm": (0, None),
+    },
+}
+
+DATE_ORDER_RULES = {
+    "orders": (
+        ("order_delivered_customer_date", "order_purchase_timestamp"),
+        ("order_estimated_delivery_date", "order_purchase_timestamp"),
+    ),
+}
+
 
 def validate_silver_table(
     table_name: str,
@@ -60,6 +119,85 @@ def validate_silver_table(
     suite.add_expectation(
         gx.expectations.ExpectTableRowCountToBeBetween(min_value=1)
     )
+
+    for column in REQUIRED_COLUMNS.get(table_name, []):
+        if column not in dataframe.columns:
+            logger.error("Table '%s': missing required column '%s'", table_name, column)
+            success = False
+            continue
+
+        suite.add_expectation(
+            gx.expectations.ExpectColumnValuesToNotBeNull(column=column)
+        )
+
+    for column, (minimum, maximum) in COLUMN_RANGES.get(table_name, {}).items():
+        if column not in dataframe.columns:
+            logger.error("Table '%s': missing quality column '%s'", table_name, column)
+            success = False
+            continue
+
+        suite.add_expectation(
+            gx.expectations.ExpectColumnValuesToBeBetween(
+                column=column,
+                min_value=minimum,
+                max_value=maximum,
+            )
+        )
+
+    for later_column, earlier_column in DATE_ORDER_RULES.get(table_name, ()):
+        missing_columns = [
+            column
+            for column in (later_column, earlier_column)
+            if column not in dataframe.columns
+        ]
+        if missing_columns:
+            logger.error(
+                "Table '%s': missing date quality columns %s",
+                table_name,
+                missing_columns,
+            )
+            success = False
+            continue
+
+        suite.add_expectation(
+            gx.expectations.ExpectColumnPairValuesAToBeGreaterThanB(
+                column_A=later_column,
+                column_B=earlier_column,
+                or_equal=True,
+                ignore_row_if="either_value_is_missing",
+            )
+        )
+
+    for column, reference_table, reference_column in REFERENTIAL_KEYS.get(
+        table_name, ()
+    ):
+        if column not in dataframe.columns:
+            logger.error(
+                "Table '%s': missing foreign-key column '%s'",
+                table_name,
+                column,
+            )
+            success = False
+            continue
+
+        reference_path = Path(silver_dir) / reference_table
+        if not reference_path.exists():
+            raise FileNotFoundError(
+                f"Reference Silver table not found: {reference_path}"
+            )
+
+        reference_values = (
+            pd.read_parquet(reference_path, columns=[reference_column])[reference_column]
+            .dropna()
+            .unique()
+            .tolist()
+        )
+        suite.add_expectation(
+            gx.expectations.ExpectColumnValuesToBeInSet(
+                column=column,
+                value_set=reference_values,
+            )
+        )
 
     key_columns = PRIMARY_KEYS.get(table_name, [])
     for column in key_columns:

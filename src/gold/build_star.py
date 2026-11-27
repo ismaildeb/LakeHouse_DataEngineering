@@ -12,6 +12,7 @@ from pathlib import Path
 import psycopg2
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
+from pyspark.sql.window import Window
 
 from src.utils.logger import get_logger
 from src.utils.spark_session import get_spark_session, stop_spark_session
@@ -123,11 +124,39 @@ def build_fact_order_items(spark: SparkSession, silver_dir: str) -> DataFrame:
     orders = spark.read.parquet(str(Path(silver_dir) / "orders"))
     items = spark.read.parquet(str(Path(silver_dir) / "order_items"))
     reviews = spark.read.parquet(str(Path(silver_dir) / "order_reviews"))
+    review_columns = [
+        column
+        for column in (
+            "review_id",
+            "order_id",
+            "review_score",
+            "review_creation_date",
+            "review_answer_timestamp",
+        )
+        if column in reviews.columns
+    ]
+    review_order = [
+        F.col(column).desc_nulls_last()
+        for column in ("review_creation_date", "review_answer_timestamp")
+        if column in review_columns
+    ]
+    review_order.extend(
+        [
+            F.col("review_id").asc(),
+            F.col("review_score").desc_nulls_last(),
+            F.to_json(
+                F.struct(*[F.col(column) for column in reviews.columns])
+            ).asc(),
+        ]
+    )
+    review_window = Window.partitionBy("order_id").orderBy(*review_order)
     review_ranked = (
         reviews
-        .select("review_id", "order_id", "review_score")
-        .where("review_id is not null")
-        .dropDuplicates(["order_id"])
+        .select(*review_columns)
+        .where(F.col("review_id").isNotNull())
+        .withColumn("_review_rank", F.row_number().over(review_window))
+        .where(F.col("_review_rank") == 1)
+        .select("order_id", "review_score")
     )
 
     fact = (

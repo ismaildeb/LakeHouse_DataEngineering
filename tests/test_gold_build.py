@@ -118,3 +118,43 @@ def test_fact_late_delivery_and_keys(spark: SparkSession, tmp_path):
     assert row["customer_key"] == "c1"
     assert row["is_late"] is True
     assert row["review_score"] == 2
+
+
+def test_fact_uses_latest_review_for_order(spark: SparkSession, tmp_path):
+    silver = tmp_path / "silver"
+    for name in ("orders", "order_items", "order_reviews"):
+        (silver / name).mkdir(parents=True)
+    spark.createDataFrame(
+        [("o1", "c1", "delivered", "2017-10-01 10:00:00",
+          "2017-10-12 10:00:00", "2017-10-10 10:00:00")],
+        [
+            "order_id",
+            "customer_id",
+            "order_status",
+            "order_purchase_timestamp",
+            "order_delivered_customer_date",
+            "order_estimated_delivery_date",
+        ],
+    ).write.mode("overwrite").parquet(str(silver / "orders"))
+    spark.createDataFrame(
+        [("o1", 1, "p1", "s1", 10.0, 2.0)],
+        ["order_id", "order_item_id", "product_id", "seller_id", "price", "freight_value"],
+    ).write.mode("overwrite").parquet(str(silver / "order_items"))
+    spark.createDataFrame(
+        [
+            ("r-tie", "o1", 1, "2017-11-02 00:00:00", "2017-11-02 12:00:00"),
+            ("r-new", "o1", 5, "2017-11-02 00:00:00", "2017-11-02 12:00:00"),
+            ("r-old", "o1", 1, "2017-11-01 00:00:00", "2017-11-01 12:00:00"),
+        ],
+        [
+            "review_id",
+            "order_id",
+            "review_score",
+            "review_creation_date",
+            "review_answer_timestamp",
+        ],
+    ).write.mode("overwrite").parquet(str(silver / "order_reviews"))
+
+    row = build_fact_order_items(spark, str(silver)).first()
+
+    assert row["review_score"] == 5
