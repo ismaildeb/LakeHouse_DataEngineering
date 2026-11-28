@@ -1,8 +1,8 @@
 """
 Airflow DAG for the Olist LakeHouse pipeline.
 
-Tasks run the modular Python entry points in execution order. Bronze, Silver,
-and Gold are idempotent because each output is replaced before publication.
+Tasks run the modular Python entry points in execution order. Bronze and Silver
+overwrite their Parquet outputs; Gold stages its tables before an atomic publish.
 """
 
 from datetime import datetime, timedelta
@@ -32,7 +32,7 @@ default_args = {
     "retries": 2,
     "retry_delay": timedelta(minutes=1),
     "retry_exponential_backoff": True,
-    "execution_timeout": timedelta(minutes=30),
+    "execution_timeout": timedelta(minutes=120),
     "on_failure_callback": on_task_failure,
 }
 
@@ -42,25 +42,19 @@ with DAG(
     description="Olist medallion pipeline: Bronze, Silver, quality, Gold",
     default_args=default_args,
     start_date=datetime(2025, 1, 1),
-    schedule_interval="@daily",
+    schedule="@daily",
     catchup=False,
     max_active_runs=1,
     tags=["olist", "lakehouse", "pfe"],
 ) as dag:
     bronze = BashOperator(
         task_id="bronze_ingestion",
-        bash_command=(
-            "cd /opt/project && "
-            "SPARK_MASTER_URL=local[1] python -m src.bronze.ingest"
-        ),
+        bash_command="cd /opt/project && python -m src.bronze.ingest",
     )
 
     silver = BashOperator(
         task_id="silver_cleaning",
-        bash_command=(
-            "cd /opt/project && "
-            "SPARK_SILVER_MASTER=local[1] python -m src.silver.clean"
-        ),
+        bash_command="cd /opt/project && python -m src.silver.clean",
     )
 
     quality_gate = BashOperator(
@@ -73,10 +67,7 @@ with DAG(
 
     gold = BashOperator(
         task_id="gold_star_build",
-        bash_command=(
-            "cd /opt/project && "
-            "SPARK_GOLD_MASTER=local[1] python -m src.gold.build_star"
-        ),
+        bash_command="cd /opt/project && python -m src.gold.build_star",
     )
 
     bronze >> silver >> quality_gate >> gold

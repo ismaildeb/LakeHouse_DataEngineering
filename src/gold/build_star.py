@@ -2,7 +2,8 @@
 Build and load the Olist Gold star schema.
 
 The transformations read Silver Parquet tables, create the five star-model
-tables, and write them into PostgreSQL through Spark JDBC.
+tables, and load them through Spark JDBC into staging before one atomic
+PostgreSQL publication.
 """
 
 import os
@@ -18,6 +19,15 @@ from src.utils.logger import get_logger
 from src.utils.spark_session import get_spark_session, stop_spark_session
 
 logger = get_logger(__name__)
+
+GOLD_TABLES = (
+    "dim_customer",
+    "dim_product",
+    "dim_seller",
+    "dim_date",
+    "fact_order_items",
+)
+STAGING_SCHEMA = "olist_staging"
 
 
 def date_key(col):
@@ -145,7 +155,7 @@ def build_fact_order_items(spark: SparkSession, silver_dir: str) -> DataFrame:
             F.col("review_id").asc(),
             F.col("review_score").desc_nulls_last(),
             F.to_json(
-                F.struct(*[F.col(column) for column in reviews.columns])
+                F.struct(*[F.col(column) for column in review_columns])
             ).asc(),
         ]
     )
@@ -191,9 +201,11 @@ def build_fact_order_items(spark: SparkSession, silver_dir: str) -> DataFrame:
             F.col("i.price").cast("double").alias("price"),
             F.col("i.freight_value").cast("double").alias("freight_value"),
             (
-                F.col("o.order_delivered_customer_date").isNotNull()
-                & F.col("o.order_estimated_delivery_date").isNotNull()
-                & (
+                F.when(
+                    F.col("o.order_delivered_customer_date").isNull()
+                    | F.col("o.order_estimated_delivery_date").isNull(),
+                    None,
+                ).otherwise(
                     F.to_date("o.order_delivered_customer_date")
                     > F.to_date("o.order_estimated_delivery_date")
                 )
@@ -205,15 +217,27 @@ def build_fact_order_items(spark: SparkSession, silver_dir: str) -> DataFrame:
     return fact
 
 
-def ensure_schema():
-    ddl_path = Path(__file__).resolve().parents[2] / "sql" / "ddl" / "01_star_schema.sql"
-    connection = psycopg2.connect(
-        host=os.getenv("POSTGRES_WAREHOUSE_HOST", "postgres-warehouse"),
-        port=int(os.getenv("POSTGRES_WAREHOUSE_PORT", "5432")),
+def _warehouse_host() -> str:
+    return os.getenv("POSTGRES_WAREHOUSE_HOST", "postgres-warehouse")
+
+
+def _warehouse_port() -> int:
+    return int(os.getenv("POSTGRES_WAREHOUSE_PORT", "5432"))
+
+
+def _pg_connect():
+    return psycopg2.connect(
+        host=_warehouse_host(),
+        port=_warehouse_port(),
         user=os.environ["POSTGRES_WAREHOUSE_USER"],
         password=os.environ["POSTGRES_WAREHOUSE_PASSWORD"],
         dbname=os.environ["POSTGRES_WAREHOUSE_DB"],
     )
+
+
+def ensure_schema():
+    ddl_path = Path(__file__).resolve().parents[2] / "sql" / "ddl" / "01_star_schema.sql"
+    connection = _pg_connect()
     try:
         with connection:
             with connection.cursor() as cursor:
@@ -224,7 +248,7 @@ def ensure_schema():
 
 def jdbc_url() -> str:
     return (
-        f"jdbc:postgresql://postgres-warehouse:5432/"
+        f"jdbc:postgresql://{_warehouse_host()}:{_warehouse_port()}/"
         f"{os.environ['POSTGRES_WAREHOUSE_DB']}"
     )
 
@@ -248,28 +272,42 @@ def write_table(df: DataFrame, table_name: str) -> int:
     return row_count
 
 
-def truncate_star_tables() -> None:
-    connection = psycopg2.connect(
-        host=os.getenv("POSTGRES_WAREHOUSE_HOST", "postgres-warehouse"),
-        port=int(os.getenv("POSTGRES_WAREHOUSE_PORT", "5432")),
-        user=os.environ["POSTGRES_WAREHOUSE_USER"],
-        password=os.environ["POSTGRES_WAREHOUSE_PASSWORD"],
-        dbname=os.environ["POSTGRES_WAREHOUSE_DB"],
-    )
+def prepare_staging_tables() -> None:
+    """Recreate isolated staging tables without touching published Gold data."""
+    connection = _pg_connect()
+    try:
+        with connection:
+            with connection.cursor() as cursor:
+                cursor.execute(f"CREATE SCHEMA IF NOT EXISTS {STAGING_SCHEMA}")
+                for table_name in GOLD_TABLES:
+                    cursor.execute(
+                        f"DROP TABLE IF EXISTS {STAGING_SCHEMA}.{table_name} CASCADE"
+                    )
+                    cursor.execute(
+                        f"CREATE TABLE {STAGING_SCHEMA}.{table_name} "
+                        f"(LIKE public.{table_name})"
+                    )
+    finally:
+        connection.close()
+
+
+def publish_star_tables() -> None:
+    """Atomically replace all published Gold tables from staging."""
+    connection = _pg_connect()
     try:
         with connection:
             with connection.cursor() as cursor:
                 cursor.execute(
-                    """
-                    TRUNCATE TABLE fact_order_items
-                    RESTART IDENTITY CASCADE;
-                    TRUNCATE TABLE dim_customer,
-                                   dim_product,
-                                   dim_seller,
-                                   dim_date
-                    RESTART IDENTITY CASCADE;
-                    """
+                    "TRUNCATE TABLE public.fact_order_items, "
+                    "public.dim_customer, public.dim_product, "
+                    "public.dim_seller, public.dim_date "
+                    "RESTART IDENTITY CASCADE"
                 )
+                for table_name in GOLD_TABLES:
+                    cursor.execute(
+                        f"INSERT INTO public.{table_name} "
+                        f"SELECT * FROM {STAGING_SCHEMA}.{table_name}"
+                    )
     finally:
         connection.close()
 
@@ -277,33 +315,28 @@ def truncate_star_tables() -> None:
 def run_gold_build(silver_dir: str | None = None) -> dict[str, int]:
     silver_dir = silver_dir or os.getenv("SILVER_PATH", "data/silver")
     ensure_schema()
-    truncate_star_tables()
     spark = get_spark_session(
         app_name="Gold_StarBuild",
-        master_url=os.getenv("SPARK_GOLD_MASTER", "local[2]"),
+        master_url=os.getenv(
+            "SPARK_GOLD_MASTER", os.getenv("SPARK_MASTER_URL", "local[2]")
+        ),
     )
     counts: dict[str, int] = {}
     try:
-        counts["dim_customer"] = write_table(
-            build_dim_customer(spark, silver_dir),
-            "dim_customer",
-        )
-        counts["dim_product"] = write_table(
-            build_dim_product(spark, silver_dir),
-            "dim_product",
-        )
-        counts["dim_seller"] = write_table(
-            build_dim_seller(spark, silver_dir),
-            "dim_seller",
-        )
-        counts["dim_date"] = write_table(
-            build_dim_date(spark, silver_dir),
-            "dim_date",
-        )
-        counts["fact_order_items"] = write_table(
-            build_fact_order_items(spark, silver_dir),
-            "fact_order_items",
-        )
+        frames = {
+            "dim_customer": build_dim_customer(spark, silver_dir),
+            "dim_product": build_dim_product(spark, silver_dir),
+            "dim_seller": build_dim_seller(spark, silver_dir),
+            "dim_date": build_dim_date(spark, silver_dir),
+            "fact_order_items": build_fact_order_items(spark, silver_dir),
+        }
+        prepare_staging_tables()
+        for table_name in GOLD_TABLES:
+            counts[table_name] = write_table(
+                frames[table_name],
+                f"{STAGING_SCHEMA}.{table_name}",
+            )
+        publish_star_tables()
     finally:
         stop_spark_session(spark)
     return counts

@@ -27,10 +27,15 @@ x-airflow-common: &airflow-common
     AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY}
     AIRFLOW__CORE__SECRET_KEY: ${AIRFLOW__CORE__SECRET_KEY}
     AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    # Tolerate temporary CPU or DNS pressure on shared Docker hosts.
+    AIRFLOW__SCHEDULER__DAG_FILE_PROCESSOR_TIMEOUT: "300"
+    AIRFLOW__SCHEDULER__PARSING_PROCESSES: "1"
+    AIRFLOW__SCHEDULER__SCHEDULER_HEARTBEAT_THRESHOLD: "180"
+    AIRFLOW__SCHEDULER__ZOMBIE_TASK_THRESHOLD: "600"
     AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${POSTGRES_AIRFLOW_USER}:${POSTGRES_AIRFLOW_PASSWORD}@postgres-airflow:5432/${POSTGRES_AIRFLOW_DB}
     AIRFLOW__WEBSERVER__WEB_SERVER_MASTER_TIMEOUT: "300"
     # Spark connection – used by PySpark jobs submitted through Airflow operators
-    SPARK_MASTER_URL: ${SPARK_MASTER_URL}
+    SPARK_MASTER_URL: ${SPARK_MASTER_URL:-local[1]}
     SPARK_DRIVER_MEMORY: ${SPARK_DRIVER_MEMORY:-512m}
     PYSPARK_SUBMIT_ARGS: "--driver-memory ${SPARK_DRIVER_MEMORY:-512m} pyspark-shell"
     # Data paths inside containers (mounted below)
@@ -39,6 +44,7 @@ x-airflow-common: &airflow-common
     SILVER_PATH: ${SILVER_PATH}
     GOLD_PATH: ${GOLD_PATH}
     # Warehouse connection – used by Gold loaders
+    POSTGRES_WAREHOUSE_HOST: postgres-warehouse
     POSTGRES_WAREHOUSE_USER: ${POSTGRES_WAREHOUSE_USER}
     POSTGRES_WAREHOUSE_PASSWORD: ${POSTGRES_WAREHOUSE_PASSWORD}
     POSTGRES_WAREHOUSE_DB: ${POSTGRES_WAREHOUSE_DB}
@@ -61,6 +67,7 @@ services:
   # Spark Master (Apache official image)
   # ---------------------------------------------------------------------------
   spark-master:
+    profiles: ["cluster"]
     build:
       context: ./spark
       dockerfile: Dockerfile
@@ -69,8 +76,8 @@ services:
     entrypoint: ["/opt/spark/bin/spark-class"]
     command: ["org.apache.spark.deploy.master.Master"]
     ports:
-      - "7077:7077"   # Spark master RPC
-      - "8081:8080"   # Spark master Web UI
+      - "127.0.0.1:7077:7077"   # Spark master RPC
+      - "127.0.0.1:8081:8080"   # Spark master Web UI
     volumes:
       - .:/opt/project
     networks:
@@ -85,6 +92,7 @@ services:
   # Spark Worker
   # ---------------------------------------------------------------------------
   spark-worker:
+    profiles: ["cluster"]
     build:
       context: ./spark
       dockerfile: Dockerfile
@@ -93,7 +101,7 @@ services:
     entrypoint: ["/opt/spark/bin/spark-class"]
     command: ["org.apache.spark.deploy.worker.Worker", "spark://spark-master:7077", "--cores", "2", "--memory", "2G"]
     ports:
-      - "8082:8081"   # Spark worker Web UI
+      - "127.0.0.1:8082:8081"   # Spark worker Web UI
     volumes:
       - .:/opt/project
     depends_on:
@@ -140,7 +148,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_WAREHOUSE_PASSWORD}
       POSTGRES_DB: ${POSTGRES_WAREHOUSE_DB}
     ports:
-      - "5433:5432"
+      - "127.0.0.1:5433:5432"
     volumes:
       - postgres-warehouse-data:/var/lib/postgresql/data
       - ./sql/ddl:/docker-entrypoint-initdb.d  # auto-runs DDL on first start
@@ -162,14 +170,25 @@ services:
     command:
       - -c
       - |
+        set -euo pipefail
         airflow db migrate
-        airflow users create \
-          --username admin \
-          --password admin \
-          --firstname Admin \
-          --lastname User \
-          --role Admin \
-          --email admin@olist.local
+        admin_user="$${AIRFLOW_ADMIN_USER:-admin}"
+        admin_firstname="$${AIRFLOW_ADMIN_FIRSTNAME:-Admin}"
+        admin_lastname="$${AIRFLOW_ADMIN_LASTNAME:-User}"
+        admin_email="$${AIRFLOW_ADMIN_EMAIL:-admin@olist.local}"
+        if ! airflow users list --output json | python -c 'import json, sys; sys.exit(0 if any(user["username"] == sys.argv[1] for user in json.load(sys.stdin)) else 1)' "$$admin_user" >/dev/null; then
+          if [ "$${AIRFLOW_ADMIN_PASSWORD:-change_me_before_use}" = "change_me_before_use" ]; then
+            echo "Set a non-default AIRFLOW_ADMIN_PASSWORD before creating the admin user." >&2
+            exit 1
+          fi
+          airflow users create \
+            --username "$$admin_user" \
+            --password "$$AIRFLOW_ADMIN_PASSWORD" \
+            --firstname "$$admin_firstname" \
+            --lastname "$$admin_lastname" \
+            --role Admin \
+            --email "$$admin_email"
+        fi
     restart: "no"
 
   # ---------------------------------------------------------------------------
@@ -185,7 +204,7 @@ services:
         rm -f /opt/airflow/airflow-webserver.pid
         exec airflow webserver --workers 2 --worker-timeout 300
     ports:
-      - "8085:8080"   # Using 8085 on host to avoid conflicts
+      - "127.0.0.1:8085:8080"   # Using 8085 on host to avoid conflicts
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
       interval: 30s
@@ -216,7 +235,7 @@ services:
     image: metabase/metabase:v0.50.36
     container_name: metabase
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     environment:
       # Persist the embedded H2 application database in the named volume below.
       MB_DB_TYPE: h2

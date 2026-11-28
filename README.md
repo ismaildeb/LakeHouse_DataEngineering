@@ -1,6 +1,8 @@
 # Pipeline Lakehouse Olist
 
-Le pipeline traite le jeu de données public Olist, composé de neuf fichiers CSV, selon une architecture médaillon Bronze/Silver/Gold.
+Projet personnel de Data Engineering appliqué au jeu de données public Olist.
+
+J’ai conçu ce pipeline pour traiter neuf fichiers CSV avec une architecture médaillon Bronze/Silver/Gold, des contrôles de qualité automatisés, un entrepôt PostgreSQL et un dashboard de KPI sous Metabase.
 
 ## Architecture
 
@@ -21,14 +23,14 @@ flowchart LR
 | Couche | Rôle |
 |---|---|
 | Bronze | Conversion des CSV en Parquet sans nettoyage métier. |
-| Silver | Nettoyage, typage, gestion des doublons et valeurs manquantes avec PySpark. |
+| Silver | Nettoyage, typage, déduplication déterministe et gestion des valeurs manquantes avec PySpark. |
 | Qualité | Validation des tables Silver avec Great Expectations avant la construction de Gold. |
 | Gold | Modèle en étoile PostgreSQL : `fact_order_items`, `dim_customer`, `dim_product`, `dim_seller`, `dim_date`. |
 | BI | Questions SQL KPI et visualisations dans Metabase. |
 
-Airflow orchestre les étapes Bronze → Silver → Qualité → Gold. Chaque étape du DAG est configurée avec des retries; les sorties de données sont remplacées lors d'une nouvelle exécution.
+Apache Airflow orchestre les étapes Bronze → Silver → Qualité → Gold. Le DAG prévoit des retries et une limite d’exécution par tâche. Bronze et Silver réécrivent leurs sorties Parquet. Gold charge d’abord des tables de staging, puis publie les cinq tables publiques dans une transaction PostgreSQL.
 
-Le DAG lance PySpark en mode local (`local[1]`) dans les conteneurs Airflow. Les services `spark-master` et `spark-worker` sont définis dans Docker Compose, mais ne sont pas utilisés par les tâches actuelles; le traitement n'est donc pas distribué sur ce cluster.
+Le mode Spark local est privilégié par défaut avec `SPARK_MASTER_URL=local[1]`. Les variables `SPARK_SILVER_MASTER` et `SPARK_GOLD_MASTER` permettent des surcharges ciblées. Les services `spark-master` et `spark-worker` sont disponibles sous le profil Docker optionnel `cluster`.
 
 ## Stack technique
 
@@ -39,13 +41,27 @@ Le DAG lance PySpark en mode local (`local[1]`) dans les conteneurs Airflow. Les
 - Great Expectations 1.25.0
 - Metabase 0.50.36
 
+## Structure du dépôt
+
+```text
+airflow/       DAG, image et dépendances Airflow
+data/          Données sources et sorties Parquet non versionnées
+docs/          Règles Silver, éléments de CV et stratégie ML
+quality/       Contrôles Great Expectations
+sql/           DDL Gold et requêtes KPI
+src/           Modules Bronze, Silver, Gold et utilitaires Spark
+spark/         Image du cluster Spark optionnel
+tests/         Tests unitaires et tests de structure du DAG
+```
+
 ## Prérequis
 
-- Docker Desktop avec au moins 8 Go de mémoire disponibles pour l'ensemble des services.
-- Python installé sur l'hôte pour générer la clé Fernet et lancer les tests locaux.
-- Les neuf fichiers Olist placés dans `data/raw/`. Ils sont téléchargeables depuis Kaggle; ils ne sont pas redistribués dans ce dépôt.
+- Docker Desktop avec au moins 8 Go de mémoire disponibles pour l’ensemble des services.
+- Python sur l’hôte pour générer la clé Fernet et exécuter les tests locaux.
+- Java 11 ou 17 sur l’hôte pour PySpark en local.
+- Les neuf fichiers Olist dans `data/raw/`. Ils sont téléchargeables depuis Kaggle et ne sont pas redistribués dans ce dépôt.
 
-Les fichiers attendus sont :
+Fichiers attendus :
 
 ```text
 olist_customers_dataset.csv
@@ -59,7 +75,7 @@ olist_sellers_dataset.csv
 product_category_name_translation.csv
 ```
 
-## Installation sous Windows / PowerShell
+## Configuration sous Windows / PowerShell
 
 Depuis la racine du dépôt :
 
@@ -68,61 +84,106 @@ Copy-Item .env.example .env
 notepad .env
 ```
 
-Remplace les valeurs d'exemple dans `.env`, notamment les mots de passe et les clés Airflow. Génère une clé Fernet avec :
+Les valeurs d’exemple de `.env` doivent être remplacées, notamment les mots de passe, les clés Airflow et `AIRFLOW_ADMIN_PASSWORD`. Le compte Airflow utilise `AIRFLOW_ADMIN_USER`.
+
+Une clé Fernet peut être générée avec :
 
 ```powershell
 python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
 ```
 
-Copie la clé obtenue dans `AIRFLOW_FERNET_KEY`. Ne partage pas et ne committe jamais `.env`.
+La clé obtenue est renseignée dans `AIRFLOW_FERNET_KEY`. Le fichier `.env` contient des secrets et ne doit jamais être partagé ni versionné.
 
-Construis et démarre les services :
+## Démarrage des services
 
 ```powershell
 docker compose up -d --build
 docker compose ps
 ```
 
-Pour suivre le scheduler :
+Journaux du scheduler :
 
 ```powershell
 docker compose logs -f airflow-scheduler
 ```
 
-Les services exposés sur l'hôte sont :
-
 | Service | URL / port hôte | Connexion |
 |---|---|---|
-| Airflow | http://localhost:8085 | `admin` / `admin` en configuration de développement |
-| Spark Master UI | http://localhost:8081 | Pas d'authentification configurée |
-| Spark Worker UI | http://localhost:8082 | Pas d'authentification configurée |
-| Metabase | http://localhost:3000 | Créer le compte administrateur lors de la première configuration |
-| PostgreSQL Warehouse | `localhost:5433` | Identifiants définis dans `.env` |
+| Airflow | http://localhost:8085 | Identifiants `AIRFLOW_ADMIN_USER` et `AIRFLOW_ADMIN_PASSWORD` de `.env` |
+| Spark Master UI | http://localhost:8081 | Profil `cluster` uniquement, sans authentification configurée |
+| Spark Worker UI | http://localhost:8082 | Profil `cluster` uniquement, sans authentification configurée |
+| Metabase | http://localhost:3000 | Compte administrateur créé lors de la première configuration |
+| PostgreSQL Warehouse | `localhost:5433` | Identifiants PostgreSQL de `.env` |
 
-Les identifiants Airflow fournis sont destinés au développement local seulement. Change-les avant toute exposition du service.
+Tous les ports publiés sont liés à `127.0.0.1`. Les identifiants fournis sont destinés au développement local.
 
-## Exécution et vérification
+Le service `airflow-init` applique les migrations et crée le compte administrateur uniquement s’il est absent. Cette initialisation est idempotente. La création d’un nouveau compte refuse un mot de passe absent ou égal à la valeur d’exemple. La modification de `AIRFLOW_ADMIN_PASSWORD` ne change pas le mot de passe d’un compte déjà créé.
 
-1. Ouvre Airflow à http://localhost:8085 et active le DAG `olist_lakehouse_pipeline`.
-2. Déclenche le DAG depuis l'interface Airflow.
-3. Vérifie que les tâches Bronze, Silver, Great Expectations et Gold terminent avec l'état `success`.
-4. Les tests Great Expectations peuvent aussi être lancés directement dans le conteneur Airflow :
+Le cluster Spark optionnel s’active avec `SPARK_MASTER_URL=spark://spark-master:7077` dans `.env`, puis :
+
+```powershell
+docker compose --profile cluster up -d
+```
+
+## Exécution du pipeline
+
+1. Activation du DAG `olist_lakehouse_pipeline` dans Airflow.
+2. Déclenchement manuel du DAG.
+3. Contrôle des tâches `bronze_ingestion`, `silver_cleaning`, `great_expectations_validation` et `gold_star_build`.
+
+Exécution directe du contrôle qualité dans le conteneur Airflow :
 
 ```powershell
 docker exec airflow-scheduler bash -lc "cd /opt/project && python -m quality.validate_silver"
 ```
 
-Pour exécuter les tests Great Expectations ciblés sur l'hôte, installe d'abord les dépendances locales (`python -m pip install -r requirements.txt`), puis lance :
+## Tests
+
+Installation des dépendances locales :
 
 ```powershell
-python -m pytest --noconftest tests/test_quality_validation.py -v
+python -m pip install -r requirements.txt
 ```
 
-Ce test ciblé évite de charger la configuration globale PySpark des tests; l'image Airflow ne contient pas `pytest` par défaut.
+Tests Bronze, Silver, Gold et qualité sans dépendre d’Airflow :
 
-## Résultats observés
+```powershell
+python -m pytest --ignore=tests/test_airflow_dag.py -q
+```
 
-Les nombres ci-dessous proviennent des validations exécutées dans les conteneurs du projet le 25 novembre 2026. Ce sont des nombres de lignes, pas des mesures de temps de traitement.
+La suite complète nécessite un environnement Airflow de développement avec `pytest`. Elle comprend les tests du DAG, des transformations Silver, du chargement Gold et des contrôles qualité.
+
+Validation finale : **41 tests réussis**.
+
+## Fiabilité du chargement Gold
+
+1. Construction des cinq DataFrames Gold à partir des tables Silver.
+2. Recréation du schéma `olist_staging` avec la structure des tables publiques.
+3. Chargement Spark JDBC dans `olist_staging`.
+4. Transaction PostgreSQL de remplacement des tables publiques.
+5. Validation de la transaction après les cinq insertions.
+
+Un échec de transformation ou de chargement laisse le dernier jeu Gold publié intact. Un échec pendant la publication provoque un rollback PostgreSQL. Le staging peut rester partiel après un échec, mais il est ignoré par Metabase et recréé à l’exécution suivante.
+
+Le DDL utilise `CREATE TABLE IF NOT EXISTS`. Toute évolution de schéma d’une table existante doit donc être appliquée explicitement avant une nouvelle publication.
+
+## Définitions des KPI
+
+| Requête SQL | Visualisation | Définition |
+|---|---|---|
+| [`01_late_delivery_rate.sql`](sql/kpi/01_late_delivery_rate.sql) | Valeur | Part des articles livrés après la date estimée, parmi les articles livrés disposant des deux dates. |
+| [`02_delivery_delay_by_state.sql`](sql/kpi/02_delivery_delay_by_state.sql) | Barres par État | Délai moyen entre l’achat et la livraison, en jours, pour les articles livrés. |
+| [`03_revenue_by_category.sql`](sql/kpi/03_revenue_by_category.sql) | Barres par catégorie | Somme du prix des articles livrés, hors frais de livraison. |
+| [`04_seller_performance.sql`](sql/kpi/04_seller_performance.sql) | Tableau | Ventes, chiffre d’affaires, note moyenne et taux de retard par vendeur. |
+| [`05_review_by_lateness.sql`](sql/kpi/05_review_by_lateness.sql) | Barres groupées | Nombre et note moyenne des commandes livrées selon leur statut de retard. |
+
+Les KPI de livraison, de ventes et de chiffre d’affaires sont calculés à la granularité des articles. Les statistiques d’avis sont calculées une seule fois par commande pour éviter le double comptage. Tous les KPI excluent les commandes dont le statut n’est pas `delivered`. Les taux de retard excluent également les lignes sans date de livraison ou sans date estimée.
+
+Lorsqu’une commande possède plusieurs avis, Gold conserve le plus récent selon la date de création, puis la date de réponse. `review_id`, la note et le contenu canonique des champs retenus pour Gold départagent les égalités de façon reproductible.
+
+## Résultats vérifiés
+
+Exécution complète du DAG validée le 28 novembre 2026.
 
 | Table Silver validée | Lignes |
 |---|---:|
@@ -130,13 +191,13 @@ Les nombres ci-dessous proviennent des validations exécutées dans les conteneu
 | geolocation | 738 332 |
 | order_items | 112 650 |
 | order_payments | 103 886 |
-| order_reviews | 101 885 |
+| order_reviews | 99 224 |
 | orders | 99 441 |
 | products | 32 951 |
 | sellers | 3 095 |
 | product_category_name_translation | 71 |
 
-| Table Gold chargée dans PostgreSQL | Lignes |
+| Table Gold publiée dans PostgreSQL | Lignes |
 |---|---:|
 | dim_customer | 99 441 |
 | dim_product | 32 951 |
@@ -144,48 +205,32 @@ Les nombres ci-dessous proviennent des validations exécutées dans les conteneu
 | dim_date | 715 |
 | fact_order_items | 112 650 |
 
-Les durées d'exécution et les valeurs agrégées des KPI ne sont pas indiquées, car elles n'ont pas été mesurées pour cette documentation.
+Les volumes des tables publiques et du staging sont identiques pour les cinq tables Gold. Les cinq requêtes KPI s’exécutent correctement sur PostgreSQL.
 
 ## Dashboard Metabase
 
-Au premier accès à Metabase, crée un compte administrateur. Ajoute ensuite une base PostgreSQL avec ces paramètres :
+La base PostgreSQL est ajoutée à Metabase avec les paramètres suivants :
 
 - **Hôte** : `postgres-warehouse`
 - **Port** : `5432`
 - **Base, utilisateur, mot de passe** : valeurs `POSTGRES_WAREHOUSE_DB`, `POSTGRES_WAREHOUSE_USER` et `POSTGRES_WAREHOUSE_PASSWORD` de `.env`
 
-Metabase et PostgreSQL sont sur le réseau Docker Compose : utilise `postgres-warehouse:5432` dans Metabase. Le port `5433` est réservé aux connexions depuis Windows.
+Metabase et PostgreSQL partagent le réseau Docker Compose. Le port `5433` est réservé aux connexions depuis Windows.
 
-Le volume Docker `metabase-data` conserve la base applicative H2 via `MB_DB_FILE=/metabase-data/metabase.db`. Pour une installation existante créée avant ce réglage, sauvegarde puis migre la base avant de recréer Metabase :
+Le volume Docker `metabase-data` conserve la base applicative H2 via `MB_DB_FILE=/metabase-data/metabase.db`. Une sauvegarde est recommandée avant toute migration de cette base.
 
-```powershell
-docker compose stop metabase
-docker cp metabase:/metabase.db/metabase.db.mv.db ..\metabase-backup.mv.db
-docker cp ..\metabase-backup.mv.db metabase:/metabase-data/metabase.db.mv.db
-docker compose up -d metabase
-```
+Les questions SQL sont créées à partir des requêtes de [`sql/kpi/`](sql/kpi/) et réunies dans le dashboard **Olist – Logistique et ventes**.
 
-L'image Metabase de ce projet s'exécute en root; aucun `chown` n'est nécessaire. Garde `metabase-backup.mv.db` tant que tu n'as pas vérifié que les questions et dashboards existants sont présents. Ne supprime pas le volume `metabase-data`.
+Validation du dashboard : les cinq cartes sont chargées et les valeurs de la carte des avis correspondent aux requêtes SQL corrigées.
 
-Crée les questions SQL depuis l'éditeur Metabase en copiant les requêtes de [`sql/kpi/`](sql/kpi/), puis enregistre-les et ajoute-les à un tableau de bord nommé **Olist – Logistique et ventes** :
+## Évolution prévue : Machine Learning
 
-| Requête SQL | Visualisation conseillée | Définition |
-|---|---|---|
-| [`01_late_delivery_rate.sql`](sql/kpi/01_late_delivery_rate.sql) | Valeur / nombre | Part des articles livrés après la date estimée. |
-| [`02_delivery_delay_by_state.sql`](sql/kpi/02_delivery_delay_by_state.sql) | Barres par État | Délai moyen entre l'achat et la livraison, en jours. |
-| [`03_revenue_by_category.sql`](sql/kpi/03_revenue_by_category.sql) | Barres par catégorie | Somme du prix des articles, hors frais de livraison. |
-| [`04_seller_performance.sql`](sql/kpi/04_seller_performance.sql) | Tableau | Ventes, chiffre d'affaires, notes et taux de retard par vendeur. |
-| [`05_review_by_lateness.sql`](sql/kpi/05_review_by_lateness.sql) | Barres groupées | Note moyenne selon le statut de retard. |
+Je prévois d’ajouter un modèle de prédiction du risque de retard de livraison à partir des tables Silver. La stratégie définit la cible, les features disponibles avant expédition, une séparation chronologique des données, la comparaison de plusieurs modèles, le suivi avec MLflow et l’exposition de la prédiction avec FastAPI.
 
-Les KPI sont calculés à la granularité des lignes d'articles de `fact_order_items`. Une note liée à une commande peut donc contribuer à plusieurs lignes d'articles pour cette commande.
-Lorsqu'une commande possède plusieurs avis, Gold conserve le plus récent selon la date de création, puis la date de réponse; `review_id`, la note et le contenu canonique de l'avis départagent les égalités de façon reproductible.
+Le modèle, MLflow et l’API ne sont pas encore intégrés au pipeline actif. Le détail est disponible dans [`docs/ml_strategy.md`](docs/ml_strategy.md).
 
-Captures du dashboard Metabase après sa configuration :
+## Documentation complémentaire
 
-![Vue d'ensemble du dashboard Olist](docs/screenshots/olist-dashboard-overview.png)
-
-![Détail des KPI du dashboard Olist](docs/screenshots/olist-dashboard-details.png)
-
-## Projet et CV
-
-Les règles de nettoyage sont décrites dans [`docs/silver_rules.md`](docs/silver_rules.md). Des formulations de CV, sans métriques non vérifiées, sont disponibles dans [`docs/cv_bullets.md`](docs/cv_bullets.md).
+- [`docs/silver_rules.md`](docs/silver_rules.md) : règles de nettoyage et de typage Silver.
+- [`docs/ml_strategy.md`](docs/ml_strategy.md) : stratégie d’ajout du Machine Learning.
+- [`docs/cv_bullets.md`](docs/cv_bullets.md) : formulations de CV fondées sur les résultats vérifiés.

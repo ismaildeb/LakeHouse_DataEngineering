@@ -108,6 +108,22 @@ def test_validate_silver_fails_negative_order_item_price(tmp_path):
     assert validate_silver_table("order_items", str(tmp_path)) is False
 
 
+def test_validate_silver_fails_zero_payment_installments(tmp_path):
+    write_reference_table(tmp_path, "orders", "order_id", ["o1"])
+    table = tmp_path / "order_payments"
+    pd.DataFrame(
+        {
+            "order_id": ["o1"],
+            "payment_sequential": [1],
+            "payment_type": ["credit_card"],
+            "payment_installments": [0],
+            "payment_value": [10.0],
+        }
+    ).to_parquet(table)
+
+    assert validate_silver_table("order_payments", str(tmp_path)) is False
+
+
 def test_validate_silver_fails_delivery_before_purchase(tmp_path):
     write_reference_table(tmp_path, "customers", "customer_id", ["c1"])
     table = tmp_path / "orders"

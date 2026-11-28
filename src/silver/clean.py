@@ -12,6 +12,7 @@ from typing import Iterable
 
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
+from pyspark.sql.window import Window
 from pyspark.sql.types import (
     DoubleType,
     IntegerType,
@@ -63,16 +64,46 @@ def drop_duplicate_rows(
     df: DataFrame,
     subset: Iterable[str],
 ) -> tuple[DataFrame, int]:
-    """Drop duplicates by key, retaining the first row in Spark scan order."""
+    """Keep the lexicographically first complete row for each key.
+
+    Ordering by every column makes conflicting duplicates deterministic and
+    independent of Spark partitioning. Null values sort last.
+    """
     subset = tuple(subset)
     before = df.count()
-    df = df.dropDuplicates(subset)
-    after = df.count()
-    return df, before - after
+    rank_column = "_silver_row_number"
+    while rank_column in df.columns:
+        rank_column = f"_{rank_column}"
+
+    window = Window.partitionBy(*subset).orderBy(
+        *[F.col(column).asc_nulls_last() for column in df.columns]
+    )
+    ranked = df.withColumn(rank_column, F.row_number().over(window))
+    result = (
+        ranked.where(F.col(rank_column) == 1)
+        .drop(rank_column)
+        .select(*df.columns)
+    )
+    after = result.count()
+    return result, before - after
+
+
+def normalize_location_columns(
+    df: DataFrame,
+    city_col: str,
+    state_col: str,
+) -> DataFrame:
+    """Normalize city names to lowercase and state codes to uppercase."""
+    if city_col in df.columns:
+        df = df.withColumn(city_col, F.lower(F.col(city_col)))
+    if state_col in df.columns:
+        df = df.withColumn(state_col, F.upper(F.col(state_col)))
+    return df
 
 
 def customers_silver(df: DataFrame) -> tuple[DataFrame, dict[str, int]]:
     df = trim_and_null_blank(df)
+    df = normalize_location_columns(df, "customer_city", "customer_state")
     df = df.dropna(subset=["customer_id"])
     df, duplicates = drop_duplicate_rows(df, ["customer_id"])
     return df, {"duplicates": duplicates}
@@ -80,6 +111,7 @@ def customers_silver(df: DataFrame) -> tuple[DataFrame, dict[str, int]]:
 
 def geolocation_silver(df: DataFrame) -> tuple[DataFrame, dict[str, int]]:
     df = trim_and_null_blank(df)
+    df = normalize_location_columns(df, "geolocation_city", "geolocation_state")
     df = df.withColumn("geolocation_lat", F.col("geolocation_lat").cast(DoubleType()))
     df = df.withColumn("geolocation_lng", F.col("geolocation_lng").cast(DoubleType()))
     df = df.dropna(subset=["geolocation_zip_code_prefix"])
@@ -98,9 +130,10 @@ def geolocation_silver(df: DataFrame) -> tuple[DataFrame, dict[str, int]]:
 
 def order_items_silver(df: DataFrame) -> tuple[DataFrame, dict[str, int]]:
     df = trim_and_null_blank(df)
-    df = df.withColumn("order_item_id", F.col("order_item_id").cast(IntegerType()))
-    df = df.withColumn("price", F.col("price").cast(DoubleType()))
-    df = df.withColumn("freight_value", F.col("freight_value").cast(DoubleType()))
+    df = convert_existing_columns(df, ("order_item_id",), IntegerType())
+    df = convert_existing_columns(df, ("price", "freight_value"), DoubleType())
+    if "shipping_limit_date" in df.columns:
+        df = df.withColumn("shipping_limit_date", F.to_timestamp("shipping_limit_date"))
     df = df.dropna(subset=["order_id", "order_item_id"])
     df, duplicates = drop_duplicate_rows(df, ["order_id", "order_item_id"])
     return df, {"duplicates": duplicates}
@@ -110,6 +143,13 @@ def order_payments_silver(df: DataFrame) -> tuple[DataFrame, dict[str, int]]:
     df = trim_and_null_blank(df)
     df = df.withColumn("payment_sequential", F.col("payment_sequential").cast(IntegerType()))
     df = df.withColumn("payment_installments", F.col("payment_installments").cast(IntegerType()))
+    df = df.withColumn(
+        "payment_installments",
+        F.when(
+            F.col("payment_installments") >= 1,
+            F.col("payment_installments"),
+        ),
+    )
     df = df.withColumn("payment_value", F.col("payment_value").cast(DoubleType()))
     df = df.dropna(subset=["order_id", "payment_sequential"])
     df, duplicates = drop_duplicate_rows(df, ["order_id", "payment_sequential"])
@@ -148,19 +188,25 @@ def orders_silver(df: DataFrame) -> tuple[DataFrame, dict[str, int]]:
 
 def products_silver(df: DataFrame) -> tuple[DataFrame, dict[str, int]]:
     df = trim_and_null_blank(df)
-    for column in (
-        "product_name_lenght",
-        "product_description_lenght",
-        "product_photos_qty",
-    ):
-        df = df.withColumn(column, F.col(column).cast(IntegerType()))
-    for column in (
-        "product_weight_g",
-        "product_length_cm",
-        "product_height_cm",
-        "product_width_cm",
-    ):
-        df = df.withColumn(column, F.col(column).cast(DoubleType()))
+    df = convert_existing_columns(
+        df,
+        (
+            "product_name_lenght",
+            "product_description_lenght",
+            "product_photos_qty",
+        ),
+        IntegerType(),
+    )
+    df = convert_existing_columns(
+        df,
+        (
+            "product_weight_g",
+            "product_length_cm",
+            "product_height_cm",
+            "product_width_cm",
+        ),
+        DoubleType(),
+    )
     df = df.dropna(subset=["product_id"])
     df, duplicates = drop_duplicate_rows(df, ["product_id"])
     return df, {"duplicates": duplicates}
@@ -168,6 +214,7 @@ def products_silver(df: DataFrame) -> tuple[DataFrame, dict[str, int]]:
 
 def sellers_silver(df: DataFrame) -> tuple[DataFrame, dict[str, int]]:
     df = trim_and_null_blank(df)
+    df = normalize_location_columns(df, "seller_city", "seller_state")
     df = df.dropna(subset=["seller_id"])
     df, duplicates = drop_duplicate_rows(df, ["seller_id"])
     return df, {"duplicates": duplicates}
@@ -235,7 +282,9 @@ def run_silver_transformation(
 
     spark = get_spark_session(
         app_name="Silver_Cleaning",
-        master_url=os.getenv("SPARK_SILVER_MASTER", "local[2]"),
+        master_url=os.getenv(
+            "SPARK_SILVER_MASTER", os.getenv("SPARK_MASTER_URL", "local[2]")
+        ),
     )
     results: dict[str, dict[str, int]] = {}
     try:
@@ -266,7 +315,9 @@ if __name__ == "__main__":
         silver_dir = os.getenv("SILVER_PATH", "data/silver")
         spark = get_spark_session(
             app_name=f"Silver_{selected_table}",
-            master_url=os.getenv("SPARK_SILVER_MASTER", "local[2]"),
+            master_url=os.getenv(
+                "SPARK_SILVER_MASTER", os.getenv("SPARK_MASTER_URL", "local[2]")
+            ),
         )
         try:
             final_count, metrics = clean_table(

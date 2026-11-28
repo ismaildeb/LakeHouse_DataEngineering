@@ -186,16 +186,19 @@ def validate_silver_table(
                 f"Reference Silver table not found: {reference_path}"
             )
 
-        reference_values = (
+        reference_values = set(
             pd.read_parquet(reference_path, columns=[reference_column])[reference_column]
             .dropna()
-            .unique()
             .tolist()
+        )
+        fk_check_col = f"_fk_valid_{column}"
+        dataframe[fk_check_col] = dataframe[column].isna() | dataframe[column].isin(
+            reference_values
         )
         suite.add_expectation(
             gx.expectations.ExpectColumnValuesToBeInSet(
-                column=column,
-                value_set=reference_values,
+                column=fk_check_col,
+                value_set=[True],
             )
         )
 

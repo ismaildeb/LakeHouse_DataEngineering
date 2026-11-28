@@ -1,9 +1,8 @@
 # =============================================================================
 # spark/Dockerfile  –  Custom PySpark image
 #
-# Base  : bitnami/spark:3.5.3
-#         → Java 11 (Temurin) + Spark 3.5.3 + Python 3.11 déjà installés
-#         → Évite apt-get et les problèmes réseau de build
+# Base  : spark:3.5.8-python3 (official Apache Spark image)
+#         -> Java + Spark 3.5.8 + Python 3 already installed in /opt/spark
 # =============================================================================
 
 FROM spark:3.5.8-python3

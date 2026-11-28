@@ -1,28 +1,28 @@
-# Regles de nettoyage Silver
+# Règles de nettoyage Silver
 
-## Principe general
+## Principe général
 
-Les donnees Bronze sont conservees sans transformation. La couche Silver
+Les données Bronze sont conservées sans transformation. La couche Silver
 applique des conversions explicites, conserve les lignes valides et rejette
-seulement les enregistrements dont une cle primaire requise est absente.
+seulement les enregistrements dont une clé primaire requise est absente.
 Le lecteur Bronze prend en charge les champs CSV entre guillemets qui couvrent
 plusieurs lignes, notamment les commentaires d'avis Olist.
 
-## Regles communes
+## Règles communes
 
 - Suppression des espaces autour des valeurs textuelles.
-- Conversion des chaines composées uniquement d'espaces ou vides en `null`.
-- Déduplication des clés primaires ou composites après typage.
+- Conversion des chaînes composées uniquement d'espaces ou vides en `null`.
+- Déduplication des clés primaires ou composites après typage. Pour une même clé, la ligne retenue est la première dans l'ordre croissant de toutes les colonnes, avec les valeurs `null` en dernier. Le résultat ne dépend donc pas de l'ordre de lecture ni du partitionnement Spark.
 - Aucune suppression basée sur les montants, dates, notes ou valeurs optionnelles.
 
 ## Types
 
-| Table | Cle | Conversions principales |
+| Table | Clé | Conversions principales |
 |---|---|---|
 | customers | customer_id | Identifiants en chaîne |
 | geolocation | zip + latitude + longitude + ville + état | Coordonnées en double |
 | order_items | order_id + order_item_id | Nombre entier, prix et fret en double |
-| order_payments | order_id + payment_sequential | Séquentiel et échéances en entier, valeur en double |
+| order_payments | order_id + payment_sequential | Séquentiel et échéances en entier, valeur en double; échéances inférieures à `1` conservées comme `null` |
 | order_reviews | review_id + order_id | Score en entier, dates en timestamp |
 | orders | order_id | Cinq colonnes temporelles en timestamp |
 | products | product_id | Dimensions et poids en nombres, longueurs en entier |
@@ -48,7 +48,7 @@ plusieurs lignes, notamment les commentaires d'avis Olist.
 - Les notes d'avis doivent être comprises entre `1` et `5`.
 - Les valeurs obligatoires des lignes de commande, paiements et avis ne peuvent
   pas être nulles; les références client, commande, produit et vendeur doivent
-  exister dans leur table Silver de référence.
+  exister dans leur table Silver de référence lorsqu'elles sont renseignées.
 - Lorsqu'une date d'achat, de livraison ou estimée est présente, une date de
   livraison ou estimée ne peut pas précéder la date d'achat.
 - Les valeurs nulles de champs métier facultatifs sont ignorées par les règles

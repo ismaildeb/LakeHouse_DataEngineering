@@ -46,6 +46,9 @@ Thumbs.db
 # --- Docker ---
 *.log
 
+# --- Archives ---
+*.zip
+
 # --- Great Expectations runtime ---
 quality/uncommitted/
 quality/.ge_store_backend_id
